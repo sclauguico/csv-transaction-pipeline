@@ -55,6 +55,25 @@ A few situations stop the run instead of just rejecting a row, because continuin
 
 Each of these exits with a different code, so a scheduler can react to them differently.
 
+## How validation works
+
+Each field has its own checker function in [`src/pipeline/validators.py`](src/pipeline/validators.py). A checker either returns the cleaned-up value or raises a `ValidationError` saying which field, which value, and why it was rejected. There are no silent fallbacks (no "if the date is bad, just use today") and no boolean return flags that the caller might forget to look at.
+
+The loader in [`src/pipeline/loader.py`](src/pipeline/loader.py) runs every checker on a row before reporting, so an operator looking at the quarantine file sees all the problems with a row at once instead of fixing them one at a time across many passes.
+
+Once a row has passed validation it becomes a `Transaction` ([`src/pipeline/models.py`](src/pipeline/models.py)), and the rest of the code can trust it. Validation happens once, at the front door.
+
+## How errors are handled
+
+There are two kinds of errors in [`src/pipeline/errors.py`](src/pipeline/errors.py), and they're kept separate on purpose:
+
+- `ValidationError` is for one bad row. The pipeline catches it deliberately, writes the row to the quarantine file with a reason, and keeps going.
+- `PipelineError` (and its subclasses `SchemaError`, `DuplicateKeyError`, `ConfigError`, `PipelineQualityError`) is for things the pipeline can't reasonably recover from. It is not caught in the middle of the run.
+
+The command-line entry point in [`src/pipeline/cli.py`](src/pipeline/cli.py) catches each known error category and exits with a specific code. There is no `except Exception` swallowing everything. Anything unexpected crashes loudly with a stack trace, which is what you want for a scheduled job: a retry on an unknown failure is better than a quiet "success" with corrupt output.
+
+When an error wraps an underlying one (for example, a date parser failure becomes a `ValidationError`), the original is preserved with `raise ... from exc` so the full chain is visible.
+
 ## Install
 
 ```bash
