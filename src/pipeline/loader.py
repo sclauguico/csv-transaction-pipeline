@@ -1,11 +1,3 @@
-"""CSV → Transaction loader.
-
-Yields (line_number, Transaction) for valid rows and
-(line_number, ValidationError) for rejected rows. The caller decides
-how to handle each. We intentionally do not log or print here so
-callers in tests, CLIs, or notebooks can route output as they see fit.
-"""
-
 import csv
 from pathlib import Path
 from typing import Iterator, Union
@@ -13,6 +5,7 @@ from typing import Iterator, Union
 from .errors import SchemaError, ValidationError
 from .models import Transaction
 from .validators import (
+    REQUIRED_COLUMNS,
     check_header,
     parse_account_id,
     parse_amount,
@@ -25,78 +18,48 @@ from .validators import (
 
 LoaderRow = Union[tuple[int, Transaction], tuple[int, ValidationError]]
 
+_FIELD_PARSERS = (
+    ("transaction_id", parse_transaction_id),
+    ("occurred_on", parse_date),
+    ("account_id", parse_account_id),
+    ("amount", parse_amount),
+    ("currency", parse_currency),
+    ("category", parse_category),
+    ("merchant_id", parse_merchant_id),
+)
+
 
 def _build(row: dict, line: int) -> Transaction:
-    """Validate a single row. Collects every field-level error so the
-    caller sees all problems with a row, not just the first one. This
-    matters for operators reviewing a quarantine file: fixing one
-    column at a time across many passes wastes their day."""
+    parsed: dict = {}
     errors: list[ValidationError] = []
-
-    def attempt(fn, key):
+    for key, parser in _FIELD_PARSERS:
         try:
-            return fn(row.get(key))
+            parsed[key] = parser(row.get(key))
         except ValidationError as exc:
             exc.line = line
             errors.append(exc)
-            return None
-
-    txn_id = attempt(parse_transaction_id, "transaction_id")
-    occurred = attempt(parse_date, "occurred_on")
-    account = attempt(parse_account_id, "account_id")
-    amount = attempt(parse_amount, "amount")
-    currency = attempt(parse_currency, "currency")
-    category = attempt(parse_category, "category")
-    merchant = attempt(parse_merchant_id, "merchant_id")
 
     if errors:
-        # Surface the first error but attach the rest so the
-        # quarantine writer can render all of them.
+        # Aggregate so an operator can fix every field in one pass.
         primary = errors[0]
         if len(errors) > 1:
             extra = "; ".join(str(e) for e in errors[1:])
-            primary = ValidationError(
-                field=None,
-                value=None,
-                reason=f"{primary} (also: {extra})",
-                line=line,
-            )
+            primary = ValidationError(None, None, f"{primary} (also: {extra})", line)
         raise primary
 
-    # Cross-field rule: a refund must be in the "refund" category.
-    # Anything else is either a miscategorisation or a sign error,
-    # both of which silently distort spend reports.
-    if amount < 0 and category != "refund":
+    if parsed["amount"] < 0 and parsed["category"] != "refund":
         raise ValidationError(
-            field=None,
-            value=None,
-            reason=(
-                f"negative amount {amount} but category is "
-                f"{category!r}, not 'refund'"
-            ),
-            line=line,
+            None, None,
+            f"negative amount {parsed['amount']} but category is "
+            f"{parsed['category']!r}, not 'refund'",
+            line,
         )
 
-    return Transaction(
-        transaction_id=txn_id,
-        occurred_on=occurred,
-        account_id=account,
-        amount=amount,
-        currency=currency,
-        category=category,
-        merchant_id=merchant,
-    )
+    return Transaction(**parsed)
 
 
 def read_transactions(path: Path) -> Iterator[LoaderRow]:
-    """Stream rows from a CSV. Raises SchemaError before yielding
-    anything if the header is wrong. I/O errors propagate to the
-    caller unchanged — we do not pretend to recover from a missing or
-    unreadable file."""
     if not path.exists():
-        # Use FileNotFoundError rather than wrapping. The caller can
-        # tell the difference between "file missing" and "file is
-        # garbage" without us inventing a new type for it.
         raise FileNotFoundError(path)
 
     with path.open(newline="", encoding="utf-8") as fh:
@@ -108,27 +71,19 @@ def read_transactions(path: Path) -> Iterator[LoaderRow]:
 
         columns = check_header(header)
 
-        # csv line numbering: header is line 1, first data row is 2.
+        # Header is line 1; data starts at line 2.
         for line, raw in enumerate(reader, start=2):
             if not raw or all(cell.strip() == "" for cell in raw):
-                # Skip fully-blank lines without complaining. A
-                # trailing newline in an otherwise clean file should
-                # not produce a quarantine entry.
                 continue
-            if len(raw) < len(columns):
+            if len(raw) < len(REQUIRED_COLUMNS):
                 yield line, ValidationError(
-                    field=None,
-                    value=raw,
-                    reason=(
-                        f"row has {len(raw)} columns, expected at least "
-                        f"{len(columns)}"
-                    ),
-                    line=line,
+                    None, raw,
+                    f"row has {len(raw)} columns, expected at least {len(columns)}",
+                    line,
                 )
                 continue
 
-            row = dict(zip(columns, raw))
             try:
-                yield line, _build(row, line)
+                yield line, _build(dict(zip(columns, raw)), line)
             except ValidationError as exc:
                 yield line, exc

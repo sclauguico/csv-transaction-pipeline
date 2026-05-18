@@ -11,7 +11,7 @@ class Transaction:
     amount: Decimal
     currency: str
     category: str
-    merchant_id: str  # empty string when not provided
+    merchant_id: str
 
     def is_refund(self) -> bool:
         return self.amount < 0
