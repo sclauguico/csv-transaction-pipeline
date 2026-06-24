@@ -1,5 +1,3 @@
-# csv-transaction-pipeline
-
 A small command-line tool that reads a CSV file of transactions, checks every row for problems, saves the good rows to one file, and writes the bad rows to a separate file with a note explaining what was wrong with each.
 
 It's the kind of step you'd put in front of a database load, so that bad data never quietly makes it into a report.
